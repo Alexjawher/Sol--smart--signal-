@@ -1,0 +1,109 @@
+const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
+
+async function getSignal() {
+  const response = await fetch(
+    "https://api.binance.com/api/v3/klines?symbol=SOLUSDT&interval=15m&limit=120"
+  );
+
+  if (!response.ok) throw new Error("Market data unavailable");
+
+  const candles = await response.json();
+  const closed = candles.slice(0, -1);
+
+  const closes = closed.map(c => Number(c[4]));
+  const volumes = closed.map(c => Number(c[5]));
+
+  function ema(values, period) {
+    const k = 2 / (period + 1);
+    let result = values[0];
+    for (let i = 1; i < values.length; i++) {
+      result = values[i] * k + result * (1 - k);
+    }
+    return result;
+  }
+
+  const price = closes[closes.length - 1];
+  const e7 = ema(closes, 7);
+  const e25 = ema(closes, 25);
+  const e99 = ema(closes, 99);
+
+  const recent = closed.slice(-20);
+  const totalVolume = recent.reduce((s, c) => s + Number(c[5]), 0);
+  const vwap = recent.reduce(
+    (s, c) => s + ((Number(c[2]) + Number(c[3]) + Number(c[4])) / 3) * Number(c[5]),
+    0
+  ) / totalVolume;
+
+  const avgVolume = volumes.slice(-21, -1).reduce((a, b) => a + b, 0) / 20;
+  const highVolume = volumes[volumes.length - 1] > avgVolume * 1.2;
+
+  let signal = "WAIT";
+  if (price > e7 && e7 > e25 && e25 > e99 && price > vwap && highVolume) {
+    signal = "BUY";
+  } else if (price < e7 && e7 < e25 && e25 < e99 && price < vwap && highVolume) {
+    signal = "SELL";
+  }
+
+  const tp = signal === "BUY" ? price * 1.015 : price * 0.985;
+  const sl = signal === "BUY" ? price * 0.99 : price * 1.01;
+
+  return `🚀 SOL SMART SIGNAL
+
+Pair: SOL/USDT
+Timeframe: 15 minutes
+
+Signal: ${signal}
+Price: ${price.toFixed(3)} USDT
+Take Profit: ${tp.toFixed(3)}
+Stop Loss: ${sl.toFixed(3)}
+
+EMA 7: ${e7.toFixed(3)}
+EMA 25: ${e25.toFixed(3)}
+EMA 99: ${e99.toFixed(3)}
+
+Volume: ${highVolume ? "High" : "Normal"}
+
+⚠️ Signals are not guaranteed.
+SELL means consider exiting a spot position, not opening a short.`;
+}
+
+async function sendMessage(chatId, text) {
+  await fetch(`https://api.telegram.org/bot${TOKEN}/sendMessage`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id: chatId, text })
+  });
+}
+
+export default async function handler(req, res) {
+  if (req.method !== "POST") {
+    return res.status(200).send("SOL SMART SIGNAL is running");
+  }
+
+  try {
+    const message = req.body?.message;
+    if (!message?.chat?.id || !message.text) {
+      return res.status(200).send("OK");
+    }
+
+    if (message.text.startsWith("/start")) {
+      await sendMessage(
+        message.chat.id,
+        "Welcome to SOL SMART SIGNAL! 🚀\n\nSend /signal to check SOL/USDT."
+      );
+    } else if (message.text.startsWith("/signal")) {
+      const signal = await getSignal();
+      await sendMessage(message.chat.id, signal);
+    }
+
+    return res.status(200).send("OK");
+  } catch (error) {
+    if (req.body?.message?.chat?.id) {
+      await sendMessage(
+        req.body.message.chat.id,
+        "Sorry, market data is temporarily unavailable. Try again later."
+      );
+    }
+    return res.status(200).send("OK");
+  }
+}
